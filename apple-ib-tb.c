@@ -159,6 +159,7 @@ struct appletb_device {
 	unsigned char		pnd_tb_disp;
 	bool			tb_autopm_off;
 	bool			restore_autopm;
+	unsigned int		disp_retries;
 	struct delayed_work	tb_work;
 	/* protects most of the above */
 	spinlock_t		tb_lock;
@@ -317,9 +318,11 @@ static int appletb_set_tb_disp(struct appletb_device *tb_dev,
 
 	/*
 	 * Keep the USB interface powered on while the touch bar display is on
-	 * for better responsiveness.
+	 * for better responsiveness. Wake it for the "off" command as well: a
+	 * control request to an autosuspended device fails with -EHOSTUNREACH
+	 * and the touch bar would stay lit.
 	 */
-	if (disp != APPLETB_CMD_DISP_OFF && !tb_dev->tb_autopm_off)
+	if (!tb_dev->tb_autopm_off)
 		tb_dev->tb_autopm_off =
 			appletb_disable_autopm(report->device);
 
@@ -397,11 +400,31 @@ static void appletb_set_tb_worker(struct work_struct *work)
 
 	if (rc2 == 0) {
 		tb_dev->cur_tb_disp = pending_disp;
+		tb_dev->disp_retries = 0;
 
 		if (tb_dev->pnd_tb_disp == pending_disp)
 			tb_dev->pnd_tb_disp = APPLETB_CMD_DISP_NONE;
 		else
 			need_reschedule = true;
+	} else if (rc2 < 0) {
+		/*
+		 * The command failed and stays pending. Without a retry the
+		 * touch bar keeps its old state until the next input event,
+		 * e.g. stays lit after the screen went off.
+		 */
+		if (tb_dev->disp_retries < 5) {
+			tb_dev->disp_retries++;
+			tb_dev->restore_autopm = false;
+			spin_unlock_irqrestore(&tb_dev->tb_lock, flags);
+			appletb_schedule_tb_update(tb_dev, 1);
+			return;
+		}
+		dev_warn(tb_dev->log_dev,
+			 "giving up setting touch bar display to %u\n",
+			 pending_disp);
+		tb_dev->disp_retries = 0;
+		if (tb_dev->pnd_tb_disp == pending_disp)
+			tb_dev->pnd_tb_disp = APPLETB_CMD_DISP_NONE;
 	}
 	current_disp = tb_dev->cur_tb_disp;
 
