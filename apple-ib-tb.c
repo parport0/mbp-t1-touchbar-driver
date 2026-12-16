@@ -1260,7 +1260,7 @@ static void appletb_remove(struct hid_device *hdev)
 		if (tb_dev->tb_autopm_off)
 			hid_hw_power(tb_dev->disp_iface.hdev, PM_HINT_NORMAL);
 
-		dev_info(tb_dev->log_dev, "Touchbar deactivated\n");
+		dev_dbg(tb_dev->log_dev, "Touchbar deactivated\n");
 	} else if (appletb_get_iface_info(tb_dev, hdev)) {
 		/*
 		 * Removed while inactive: suspend/freeze cleared "active", and
@@ -1354,7 +1354,7 @@ static int appletb_suspend(struct hid_device *hdev, pm_message_t message)
 
 	spin_unlock_irqrestore(&tb_dev->tb_lock, flags);
 
-	dev_info(tb_dev->log_dev, "Touchbar suspended.\n");
+	dev_dbg(tb_dev->log_dev, "Touchbar suspended.\n");
 
 	return 0;
 }
@@ -1383,7 +1383,7 @@ static int appletb_reset_resume(struct hid_device *hdev)
 
 		appletb_update_touchbar_no_lock(tb_dev, true);
 
-		dev_info(tb_dev->log_dev, "Touchbar resumed.\n");
+		dev_dbg(tb_dev->log_dev, "Touchbar resumed.\n");
 	}
 
 	spin_unlock_irqrestore(&tb_dev->tb_lock, flags);
