@@ -581,6 +581,15 @@ static void appletb_update_touchbar_no_lock(struct appletb_device *tb_dev,
 	if (need_update) {
 		cancel_delayed_work(&tb_dev->tb_work);
 		appletb_schedule_tb_update(tb_dev, 0);
+	} else if (!delayed_work_pending(&tb_dev->tb_work) &&
+		   (tb_dev->idle_timeout > 0 || tb_dev->dim_timeout > 0)) {
+		/*
+		 * The dim/idle timer only re-arms itself from the worker. If that
+		 * chain was ever dropped (e.g. interfaces re-bound at boot), input
+		 * would never arm it again and the touch bar would stay lit
+		 * forever. Re-arm it here; the worker computes the time left.
+		 */
+		appletb_schedule_tb_update(tb_dev, 1);
 	}
 }
 
