@@ -33,6 +33,7 @@
 #include <linux/jiffies.h>
 #include <linux/ktime.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
 #include <linux/string.h>
@@ -144,6 +145,7 @@ struct appletb_device {
 	}			mode_iface, disp_iface;
 
 	struct input_handler	inp_handler;
+	bool			inp_handler_registered;
 	struct input_handle	kbd_handle;
 	struct input_handle	tpd_handle;
 
@@ -159,6 +161,7 @@ struct appletb_device {
 	unsigned char		pnd_tb_disp;
 	bool			tb_autopm_off;
 	bool			restore_autopm;
+	unsigned int		disp_retries;
 	struct delayed_work	tb_work;
 	/* protects most of the above */
 	spinlock_t		tb_lock;
@@ -317,9 +320,11 @@ static int appletb_set_tb_disp(struct appletb_device *tb_dev,
 
 	/*
 	 * Keep the USB interface powered on while the touch bar display is on
-	 * for better responsiveness.
+	 * for better responsiveness. Wake it for the "off" command as well: a
+	 * control request to an autosuspended device fails with -EHOSTUNREACH
+	 * and the touch bar would stay lit.
 	 */
-	if (disp != APPLETB_CMD_DISP_OFF && !tb_dev->tb_autopm_off)
+	if (!tb_dev->tb_autopm_off)
 		tb_dev->tb_autopm_off =
 			appletb_disable_autopm(report->device);
 
@@ -397,11 +402,31 @@ static void appletb_set_tb_worker(struct work_struct *work)
 
 	if (rc2 == 0) {
 		tb_dev->cur_tb_disp = pending_disp;
+		tb_dev->disp_retries = 0;
 
 		if (tb_dev->pnd_tb_disp == pending_disp)
 			tb_dev->pnd_tb_disp = APPLETB_CMD_DISP_NONE;
 		else
 			need_reschedule = true;
+	} else if (rc2 < 0) {
+		/*
+		 * The command failed and stays pending. Without a retry the
+		 * touch bar keeps its old state until the next input event,
+		 * e.g. stays lit after the screen went off.
+		 */
+		if (tb_dev->disp_retries < 5) {
+			tb_dev->disp_retries++;
+			tb_dev->restore_autopm = false;
+			spin_unlock_irqrestore(&tb_dev->tb_lock, flags);
+			appletb_schedule_tb_update(tb_dev, 1);
+			return;
+		}
+		dev_warn(tb_dev->log_dev,
+			 "giving up setting touch bar display to %u\n",
+			 pending_disp);
+		tb_dev->disp_retries = 0;
+		if (tb_dev->pnd_tb_disp == pending_disp)
+			tb_dev->pnd_tb_disp = APPLETB_CMD_DISP_NONE;
 	}
 	current_disp = tb_dev->cur_tb_disp;
 
@@ -581,6 +606,15 @@ static void appletb_update_touchbar_no_lock(struct appletb_device *tb_dev,
 	if (need_update) {
 		cancel_delayed_work(&tb_dev->tb_work);
 		appletb_schedule_tb_update(tb_dev, 0);
+	} else if (!delayed_work_pending(&tb_dev->tb_work) &&
+		   (tb_dev->idle_timeout > 0 || tb_dev->dim_timeout > 0)) {
+		/*
+		 * The dim/idle timer only re-arms itself from the worker. If that
+		 * chain was ever dropped (e.g. interfaces re-bound at boot), input
+		 * would never arm it again and the touch bar would stay lit
+		 * forever. Re-arm it here; the worker computes the time left.
+		 */
+		appletb_schedule_tb_update(tb_dev, 1);
 	}
 }
 
@@ -1063,6 +1097,51 @@ static const struct input_device_id appletb_input_devices[] = {
 	{ },			/* Terminating zero entry */
 };
 
+/*
+ * The input handler lives in the single global appletb_dev. Suspend/freeze
+ * clears "active"; if the T1 then re-enumerates on resume (seen after
+ * hibernation: "usb 1-3: device firmware changed") instead of resuming,
+ * remove() used to skip the unregistration, and the next probe registered the
+ * same handler again: the input core's list is corrupted (kernel BUG in
+ * list_add), the USB hub worker dies holding its locks, the system hangs.
+ * Register and unregister only through these helpers.
+ */
+static DEFINE_MUTEX(appletb_handler_lock);
+
+static int appletb_register_handler(struct appletb_device *tb_dev)
+{
+	int rc = 0;
+
+	mutex_lock(&appletb_handler_lock);
+	if (!tb_dev->inp_handler_registered) {
+		tb_dev->inp_handler.event = appletb_inp_event;
+		tb_dev->inp_handler.connect = appletb_inp_connect;
+		tb_dev->inp_handler.disconnect = appletb_inp_disconnect;
+		tb_dev->inp_handler.name = "appletb";
+		tb_dev->inp_handler.id_table = appletb_input_devices;
+		tb_dev->inp_handler.private = tb_dev;
+		rc = input_register_handler(&tb_dev->inp_handler);
+		if (!rc)
+			tb_dev->inp_handler_registered = true;
+	} else if (tb_dev->log_dev) {
+		dev_warn(tb_dev->log_dev,
+			 "input handler already registered (re-enumeration?), keeping it\n");
+	}
+	mutex_unlock(&appletb_handler_lock);
+
+	return rc;
+}
+
+static void appletb_unregister_handler(struct appletb_device *tb_dev)
+{
+	mutex_lock(&appletb_handler_lock);
+	if (tb_dev->inp_handler_registered) {
+		input_unregister_handler(&tb_dev->inp_handler);
+		tb_dev->inp_handler_registered = false;
+	}
+	mutex_unlock(&appletb_handler_lock);
+}
+
 static int appletb_probe(struct hid_device *hdev,
 			 const struct hid_device_id *id)
 {
@@ -1121,14 +1200,7 @@ static int appletb_probe(struct hid_device *hdev,
 		appletb_update_touchbar(tb_dev, false);
 
 		/* set up the input handler */
-		tb_dev->inp_handler.event = appletb_inp_event;
-		tb_dev->inp_handler.connect = appletb_inp_connect;
-		tb_dev->inp_handler.disconnect = appletb_inp_disconnect;
-		tb_dev->inp_handler.name = "appletb";
-		tb_dev->inp_handler.id_table = appletb_input_devices;
-		tb_dev->inp_handler.private = tb_dev;
-
-		rc = input_register_handler(&tb_dev->inp_handler);
+		rc = appletb_register_handler(tb_dev);
 		if (rc) {
 			dev_err(tb_dev->log_dev,
 				"Unable to register keyboard handler (%d)\n",
@@ -1151,7 +1223,7 @@ static int appletb_probe(struct hid_device *hdev,
 	return 0;
 
 unreg_handler:
-	input_unregister_handler(&tb_dev->inp_handler);
+	appletb_unregister_handler(tb_dev);
 mark_inactive:
 	appletb_test_and_mark_inactive(tb_dev, hdev);
 	cancel_delayed_work_sync(&tb_dev->tb_work);
@@ -1179,7 +1251,7 @@ static void appletb_remove(struct hid_device *hdev)
 		sysfs_remove_group(&tb_dev->mode_iface.hdev->dev.kobj,
 				   &appletb_attr_group);
 
-		input_unregister_handler(&tb_dev->inp_handler);
+		appletb_unregister_handler(tb_dev);
 
 		cancel_delayed_work_sync(&tb_dev->tb_work);
 		appletb_set_tb_mode(tb_dev, APPLETB_CMD_MODE_OFF);
@@ -1188,7 +1260,15 @@ static void appletb_remove(struct hid_device *hdev)
 		if (tb_dev->tb_autopm_off)
 			hid_hw_power(tb_dev->disp_iface.hdev, PM_HINT_NORMAL);
 
-		dev_info(tb_dev->log_dev, "Touchbar deactivated\n");
+		dev_dbg(tb_dev->log_dev, "Touchbar deactivated\n");
+	} else if (appletb_get_iface_info(tb_dev, hdev)) {
+		/*
+		 * Removed while inactive: suspend/freeze cleared "active", and
+		 * the T1 re-enumerated on resume instead of resuming. The input
+		 * handler is still registered; drop it so the new interfaces
+		 * can register it again.
+		 */
+		appletb_unregister_handler(tb_dev);
 	}
 
 	hid_hw_close(hdev);
@@ -1274,7 +1354,7 @@ static int appletb_suspend(struct hid_device *hdev, pm_message_t message)
 
 	spin_unlock_irqrestore(&tb_dev->tb_lock, flags);
 
-	dev_info(tb_dev->log_dev, "Touchbar suspended.\n");
+	dev_dbg(tb_dev->log_dev, "Touchbar suspended.\n");
 
 	return 0;
 }
@@ -1303,7 +1383,7 @@ static int appletb_reset_resume(struct hid_device *hdev)
 
 		appletb_update_touchbar_no_lock(tb_dev, true);
 
-		dev_info(tb_dev->log_dev, "Touchbar resumed.\n");
+		dev_dbg(tb_dev->log_dev, "Touchbar resumed.\n");
 	}
 
 	spin_unlock_irqrestore(&tb_dev->tb_lock, flags);
@@ -1378,6 +1458,7 @@ error:
 static void __exit appletb_exit(void)
 {
 	hid_unregister_driver(&appletb_hid_driver);
+	appletb_unregister_handler(appletb_dev);
 	appletb_free_device(appletb_dev);
 }
 

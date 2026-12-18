@@ -390,6 +390,20 @@ static const struct iio_chan_spec appleals_channels[] = {
 	}
 };
 
+/*
+ * Samples are pushed from the HID report handler, the trigger is never polled.
+ * The poll function still needs a threaded handler: the IIO core requests its
+ * IRQ with IRQF_ONESHOT, and Linux 7.3+ warns about IRQF_ONESHOT without one
+ * when iio-sensor-proxy enables the buffer.
+ */
+static irqreturn_t appleals_trigger_handler(int irq, void *p)
+{
+	struct iio_poll_func *pf = p;
+
+	iio_trigger_notify_done(pf->indio_dev->trig);
+	return IRQ_HANDLED;
+}
+
 static const struct iio_trigger_ops appleals_trigger_ops = {
 	.set_trigger_state = &appleals_enable_events,
 };
@@ -474,8 +488,8 @@ static int appleals_config_iio(struct appleals_device *als_dev)
 	iio_dev->modes = INDIO_DIRECT_MODE;
 
 	rc = devm_iio_triggered_buffer_setup(parent, iio_dev,
-					     &iio_pollfunc_store_time, NULL,
-					     NULL);
+					     &iio_pollfunc_store_time,
+					     &appleals_trigger_handler, NULL);
 	if (rc) {
 		hid_err(als_dev->hid_dev,
 			"Failed to set up iio triggered buffer: %d\n", rc);
